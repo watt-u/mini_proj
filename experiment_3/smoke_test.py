@@ -4,6 +4,7 @@ import csv
 import json
 import tarfile
 import tempfile
+from argparse import Namespace
 from io import BytesIO
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from torch.utils.data import DataLoader
 
 from experiment_3.config import CLASS_NAMES
 from experiment_3.dataset import create_datasets
+from experiment_3.gradcam import generate_gradcam_summary
 from experiment_3.model import build_model
 from experiment_3.shards import build_image_uri
 
@@ -75,7 +77,8 @@ def _create_synthetic_shards(root: Path) -> Path:
 
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
-        manifest_path = _create_synthetic_shards(Path(tmp_dir))
+        root = Path(tmp_dir)
+        manifest_path = _create_synthetic_shards(root)
         bundle = create_datasets(
             shard_manifest=manifest_path,
             image_size=128,
@@ -100,8 +103,56 @@ def main() -> None:
         loss.backward()
         optimizer.step()
 
+        run_name = "synthetic_gradcam"
+        output_dir = root / "outputs"
+        run_dir = output_dir / run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "backbone": "resnet18",
+                    "image_size": 128,
+                    "pretrained": False,
+                    "seed": 42,
+                    "shard_manifest": str(manifest_path),
+                    "normalization_sample_size": 6,
+                    "max_pos_weight": 20.0,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        torch.save({"model_state_dict": model.state_dict()}, run_dir / "best_model.pt")
+
+        gradcam_summary = generate_gradcam_summary(
+            Namespace(
+                run_name=run_name,
+                output_dir=output_dir,
+                checkpoint=None,
+                split="test",
+                sample_index=0,
+                sample_seed=42,
+                positive_only=True,
+                label="",
+                label_index=None,
+                top_k=3,
+                data_root=None,
+                labels_csv=None,
+                shard_manifest=None,
+                device="cpu",
+            )
+        )
+        visualization_path = Path(str(gradcam_summary["visualization_path"]))
+        summary_path = Path(str(gradcam_summary["summary_path"]))
+        if not visualization_path.exists():
+            raise FileNotFoundError(f"Expected Grad-CAM visualization at {visualization_path}")
+        if not summary_path.exists():
+            raise FileNotFoundError(f"Expected Grad-CAM summary at {summary_path}")
+
         summary = {
             "data_mode": bundle.data_mode,
+            "gradcam_summary_path": str(summary_path),
+            "gradcam_visualization_path": str(visualization_path),
             "input_shape": list(inputs.shape),
             "target_shape": list(targets.shape),
             "logit_shape": list(logits.shape),

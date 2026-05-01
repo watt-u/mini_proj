@@ -66,6 +66,24 @@ uv run python -m experiment_3.sync_outputs --run-name exp3_densenet320 --once
 uv run tensorboard --logdir experiment_3/outputs/<run_name>/tensorboard
 ```
 
+## Grad-CAM Explanation
+
+Generate one automatic sample from a split and save a visual summary that shows the processed X-ray, Grad-CAM heatmap, model predictions, and ground-truth labels:
+
+```bash
+uv run python -m experiment_3.gradcam --run-name <run_name>
+```
+
+Useful options:
+
+```bash
+uv run python -m experiment_3.gradcam --run-name <run_name> --split val --sample-index 3
+uv run python -m experiment_3.gradcam --run-name <run_name> --label Effusion
+uv run python -m experiment_3.gradcam --run-name <run_name> --shard-manifest dataset/shard_manifest.csv
+```
+
+Outputs are written under `experiment_3/outputs/<run_name>/gradcam/` as a PNG summary plus a JSON sidecar.
+
 ## Resume Training
 
 Resume only from numbered training checkpoints, not from `best_model.pt`.
