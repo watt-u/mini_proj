@@ -18,6 +18,31 @@ Shard-first Modal paths:
 
 The shard manifest is the source of truth for sample discovery and patient-group splitting.
 
+## Initial data ingestion (shards)
+
+Before Modal training, populate the `nih-chestxray` volume with shard files and metadata using the ingestion entrypoint in `ingestion/modal_ingest_nih.py`.
+
+Small validation run:
+
+```bash
+uv run modal run ingestion/modal_ingest_nih.py
+```
+
+Example larger run with explicit shard sizing:
+
+```bash
+uv run modal run ingestion/modal_ingest_nih.py --max-archives 12 --max-images 0 --images-per-shard 1024
+```
+
+This creates or updates:
+
+- `/mnt/nih/metadata/Data_Entry_2017_v2020.csv`
+- `/mnt/nih/metadata/shard_manifest.csv`
+- `/mnt/nih/metadata/subset_manifest.csv`
+- `/mnt/nih/shards/images-*.tar`
+
+Reruns are incremental at the image level: already ingested image names are skipped and new images are appended into the next shard files.
+
 ## Modal defaults
 
 - GPU: `L4`
