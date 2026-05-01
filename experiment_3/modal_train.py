@@ -95,7 +95,7 @@ def _build_config(
 
 @app.function(
     image=image,
-    gpu="L4",
+    gpu="H100",
     cpu=16,
     memory=16384,
     ephemeral_disk=1024 * 1024,

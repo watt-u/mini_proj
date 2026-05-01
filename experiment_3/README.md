@@ -65,3 +65,19 @@ uv run python -m experiment_3.sync_outputs --run-name exp3_densenet320 --once
 ```bash
 uv run tensorboard --logdir experiment_3/outputs/<run_name>/tensorboard
 ```
+
+## Resume Training
+
+Resume only from numbered training checkpoints, not from `best_model.pt`.
+
+Local:
+
+```bash
+uv run python -m experiment_3.train --run-name <run_name> --epochs 12 --resume-from experiment_3/outputs/<run_name>/checkpoints/epoch_009.pt
+```
+
+Modal:
+
+```bash
+uv run modal run experiment_3/modal_train.py --run-name <run_name> --epochs 12 --resume-from /mnt/out/experiment_3/<run_name>/checkpoints/epoch_009.pt
+```

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import re
+import shutil
 import time
 from datetime import datetime
 from pathlib import Path
@@ -22,10 +22,6 @@ from experiment_3.config import CLASS_NAMES, DEFAULT_IMAGE_ROOT, DEFAULT_LABELS_
 from experiment_3.dataset import create_datasets
 from experiment_3.metrics import multilabel_f1, safe_macro_auroc_with_names, tune_thresholds
 from experiment_3.model import build_model
-
-
-CHECKPOINT_EPOCH_PATTERN = re.compile(r"epoch_(\d+)\.pt$")
-
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train experiment_3 NIH ChestX-ray models locally or on Modal.")
@@ -285,8 +281,62 @@ def save_json(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def write_jsonl(path: Path, payloads: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        for payload in payloads:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
+
 def load_json(path: Path) -> dict[str, object]:
     return json.loads(path.read_text())
+
+
+def load_jsonl(path: Path) -> list[dict[str, object]]:
+    if not path.exists():
+        return []
+
+    payloads: list[dict[str, object]] = []
+    for line in path.read_text().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        payload = json.loads(stripped)
+        if isinstance(payload, dict):
+            payloads.append(payload)
+    return payloads
+
+
+def _epoch_number(payload: dict[str, object]) -> int | None:
+    epoch = payload.get("epoch")
+    return epoch if isinstance(epoch, int) else None
+
+
+def trim_epoch_history(epoch_payloads: list[dict[str, object]], start_epoch: int) -> list[dict[str, object]]:
+    return [payload for payload in epoch_payloads if (_epoch_number(payload) or 0) < start_epoch]
+
+
+def rebuild_tensorboard_history(writer: SummaryWriter, epoch_payloads: list[dict[str, object]]) -> None:
+    for epoch_summary in epoch_payloads:
+        epoch = _epoch_number(epoch_summary)
+        if epoch is None:
+            continue
+
+        train_metrics = epoch_summary.get("train")
+        if isinstance(train_metrics, dict):
+            log_metrics_to_tensorboard(writer, "train", train_metrics, epoch)
+
+        val_metrics = epoch_summary.get("val")
+        if isinstance(val_metrics, dict):
+            log_metrics_to_tensorboard(writer, "val", val_metrics, epoch)
+
+        duration_seconds = epoch_summary.get("duration_seconds")
+        if isinstance(duration_seconds, int | float):
+            writer.add_scalar("runtime/epoch_duration_seconds", duration_seconds, epoch)
+
+        learning_rate = epoch_summary.get("learning_rate")
+        if isinstance(learning_rate, int | float):
+            writer.add_scalar("optimizer/learning_rate", learning_rate, epoch)
 
 
 def _load_model_state(path: Path, model: nn.Module, device: torch.device) -> dict[str, object]:
@@ -308,6 +358,10 @@ def load_resume_state(
 ) -> tuple[int, float, list[float] | None, Path | None]:
     checkpoint = torch.load(resume_from, map_location=device)
     if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        if "optimizer_state_dict" not in checkpoint:
+            raise ValueError(
+                f"Resume checkpoint {resume_from} is missing optimizer state. Resume from checkpoints/epoch_XXX.pt, not best_model.pt."
+            )
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer_state = checkpoint.get("optimizer_state_dict")
         if optimizer_state is not None:
@@ -325,10 +379,7 @@ def load_resume_state(
         best_model_path = Path(best_model_path_value) if isinstance(best_model_path_value, str) and best_model_path_value else None
         return start_epoch, best_macro_auroc, best_thresholds, best_model_path
 
-    model.load_state_dict(checkpoint)
-    match = CHECKPOINT_EPOCH_PATTERN.search(resume_from.name)
-    resumed_epoch = int(match.group(1)) if match is not None else 0
-    return resumed_epoch + 1, float("-inf"), None, None
+    raise ValueError(f"Resume checkpoint {resume_from} is not a full training checkpoint. Resume from checkpoints/epoch_XXX.pt.")
 
 
 def run_training(
@@ -352,8 +403,6 @@ def run_training(
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
-    writer = SummaryWriter(log_dir=str(tensorboard_dir))
-
     bundle, train_loader, val_loader, test_loader = create_dataloaders(args)
     model = build_model(backbone=args.backbone, num_classes=len(CLASS_NAMES), pretrained=args.pretrained).to(device)
     if device.type == "cuda":
@@ -366,29 +415,6 @@ def run_training(
     scaler = GradScaler(device="cuda", enabled=amp_enabled)
 
     save_json(config_path, make_serializable_args(args))
-
-    run_summary: dict[str, object]
-    if args.resume_from is not None and metrics_json_path.exists():
-        run_summary = load_json(metrics_json_path)
-        if not isinstance(run_summary.get("epochs"), list):
-            run_summary["epochs"] = []
-    else:
-        run_summary = {"epochs": []}
-
-    run_summary.update(
-        {
-            "device": str(device),
-            "class_names": CLASS_NAMES,
-            "run_dir": str(run_dir),
-            "data_mode": bundle.data_mode,
-            "train_size": len(bundle.train_dataset),
-            "val_size": len(bundle.val_dataset),
-            "test_size": len(bundle.test_dataset),
-            "backbone": args.backbone,
-            "normalization_mean": bundle.normalization_mean,
-            "normalization_std": bundle.normalization_std,
-        }
-    )
 
     best_model_path = run_dir / "best_model.pt"
     best_thresholds: list[float] | None = None
@@ -422,6 +448,47 @@ def run_training(
 
     if start_epoch > args.epochs:
         raise ValueError(f"Resume checkpoint is already at epoch {start_epoch - 1}, which exceeds requested epochs={args.epochs}")
+
+    run_summary: dict[str, object]
+    existing_epoch_summaries: list[dict[str, object]] = []
+    if args.resume_from is not None and metrics_json_path.exists():
+        run_summary = load_json(metrics_json_path)
+    else:
+        run_summary = {"epochs": []}
+
+    existing_epochs = run_summary.get("epochs")
+    if isinstance(existing_epochs, list):
+        existing_epoch_summaries = [payload for payload in existing_epochs if isinstance(payload, dict)]
+    elif args.resume_from is not None:
+        existing_epoch_summaries = load_jsonl(metrics_jsonl_path)
+
+    if args.resume_from is not None:
+        existing_epoch_summaries = trim_epoch_history(existing_epoch_summaries, start_epoch)
+        run_summary["epochs"] = existing_epoch_summaries
+        write_jsonl(metrics_jsonl_path, existing_epoch_summaries)
+        if tensorboard_dir.exists():
+            shutil.rmtree(tensorboard_dir)
+    else:
+        run_summary["epochs"] = existing_epoch_summaries
+
+    run_summary.update(
+        {
+            "device": str(device),
+            "class_names": CLASS_NAMES,
+            "run_dir": str(run_dir),
+            "data_mode": bundle.data_mode,
+            "train_size": len(bundle.train_dataset),
+            "val_size": len(bundle.val_dataset),
+            "test_size": len(bundle.test_dataset),
+            "backbone": args.backbone,
+            "normalization_mean": bundle.normalization_mean,
+            "normalization_std": bundle.normalization_std,
+        }
+    )
+    save_json(metrics_json_path, run_summary)
+
+    writer = SummaryWriter(log_dir=str(tensorboard_dir))
+    rebuild_tensorboard_history(writer, existing_epoch_summaries)
 
     epochs_without_improvement = 0
 
