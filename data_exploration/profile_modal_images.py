@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from data_exploration.common import CLASS_NAMES, load_metadata, write_json
+from data_exploration.common import CLASS_NAMES, load_metadata, parse_labels, write_json
+from experiment_2.shards import ShardArchiveCache
 
 
 APP_NAME = "data-exploration-profile"
@@ -23,7 +24,7 @@ app = modal.App(APP_NAME)
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("numpy>=2.3.4", "pandas>=2.3.3", "pillow>=12.0.0")
-    .add_local_python_source("data_exploration", "experiment_1")
+    .add_local_python_source("data_exploration", "experiment_1", "experiment_2")
 )
 data_volume = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=False, version=2)
 output_volume = modal.Volume.from_name(OUTPUT_VOLUME_NAME, create_if_missing=True, version=2)
@@ -44,34 +45,53 @@ def _build_output_dir(output_subdir: str) -> Path:
 def profile_images(sample_size: int = 1024, seed: int = 42, output_subdir: str = "") -> dict[str, object]:
     labels_csv = Path(DATA_MOUNT_PATH) / "metadata" / "Data_Entry_2017_v2020.csv"
     image_root = Path(DATA_MOUNT_PATH) / "images"
+    shard_manifest = Path(DATA_MOUNT_PATH) / "metadata" / "shard_manifest.csv"
     output_dir = _build_output_dir(output_subdir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    frame = load_metadata(labels_csv)
-    image_paths = sorted(image_root.glob("*.png"))
-    image_name_set = {path.name for path in image_paths}
-    frame["has_image"] = frame["image_index"].isin(image_name_set)
-    matched_frame = frame[frame["has_image"]].reset_index(drop=True)
+    archive_cache = ShardArchiveCache()
+    if shard_manifest.exists():
+        frame = pd.read_csv(shard_manifest)
+        frame["label_list"] = frame["finding_labels"].map(parse_labels)
+        frame["has_image"] = True
+        matched_frame = frame.reset_index(drop=True)
+        image_paths = sorted((Path(DATA_MOUNT_PATH) / "shards").glob("images-*.tar"))
+        image_name_set = set(matched_frame["image_index"])
+        storage_root = Path(DATA_MOUNT_PATH) / "shards"
+    else:
+        frame = load_metadata(labels_csv)
+        image_paths = sorted(image_root.glob("*.png"))
+        image_name_set = {path.name for path in image_paths}
+        frame["has_image"] = frame["image_index"].isin(image_name_set)
+        matched_frame = frame[frame["has_image"]].reset_index(drop=True)
+        storage_root = image_root
 
     sample_n = min(sample_size, len(matched_frame))
     sampled = matched_frame.sample(n=sample_n, random_state=seed) if sample_n else matched_frame.head(0)
 
     metrics: list[dict[str, object]] = []
-    for _, row in sampled.iterrows():
-        image_path = image_root / row["image_index"]
-        with Image.open(image_path) as image_file:
-            image_array = np.asarray(image_file.convert("L"), dtype=np.float32)
-        metrics.append(
-            {
-                "image_index": row["image_index"],
-                "width": int(image_array.shape[1]),
-                "height": int(image_array.shape[0]),
-                "pixel_mean": float(image_array.mean()),
-                "pixel_std": float(image_array.std()),
-                "pixel_min": int(image_array.min()),
-                "pixel_max": int(image_array.max()),
-            }
-        )
+    try:
+        for _, row in sampled.iterrows():
+            if "shard_path" in row and pd.notna(row["shard_path"]):
+                image_file = archive_cache.open_image(Path(DATA_MOUNT_PATH) / str(row["shard_path"]), str(row["member_name"]))
+            else:
+                image_file = Image.open(image_root / row["image_index"])
+
+            with image_file:
+                image_array = np.asarray(image_file.convert("L"), dtype=np.float32)
+            metrics.append(
+                {
+                    "image_index": row["image_index"],
+                    "width": int(image_array.shape[1]),
+                    "height": int(image_array.shape[0]),
+                    "pixel_mean": float(image_array.mean()),
+                    "pixel_std": float(image_array.std()),
+                    "pixel_min": int(image_array.min()),
+                    "pixel_max": int(image_array.max()),
+                }
+            )
+    finally:
+        archive_cache.close()
 
     metrics_frame = pd.DataFrame(metrics)
     shape_summary = (
@@ -94,7 +114,7 @@ def profile_images(sample_size: int = 1024, seed: int = 42, output_subdir: str =
             {
                 "label": label,
                 "image_index": selected["image_index"],
-                "image_path": f"{DATA_MOUNT_PATH}/images/{selected['image_index']}",
+                "image_path": selected.get("image_path", f"{DATA_MOUNT_PATH}/images/{selected['image_index']}"),
                 "patient_id": int(selected["patient_id"]),
                 "patient_sex": selected["patient_sex"],
                 "view_position": selected["view_position"],
@@ -103,7 +123,7 @@ def profile_images(sample_size: int = 1024, seed: int = 42, output_subdir: str =
 
     inventory = {
         "labels_csv": str(labels_csv),
-        "image_root": str(image_root),
+        "image_root": str(storage_root),
         "total_metadata_rows": int(len(frame)),
         "images_on_volume": int(len(image_paths)),
         "matched_rows": int(len(matched_frame)),

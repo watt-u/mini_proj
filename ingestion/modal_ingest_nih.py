@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
+import re
 import shutil
 import tarfile
 import urllib.request
@@ -16,11 +18,30 @@ VOLUME_NAME = "nih-chestxray"
 VOLUME_MOUNT_PATH = "/mnt/nih"
 DEFAULT_SUBSET_ARCHIVES = 1
 DEFAULT_MAX_IMAGES = 5000
+DEFAULT_IMAGES_PER_SHARD = 1024
 DOWNLOAD_CHUNK_SIZE = 8 * 1024 * 1024
 MIN_EPHEMERAL_DISK_MIB = 512 * 1024
 
 LOCAL_LABELS_CSV = Path(__file__).resolve().parents[1] / "dataset" / "Data_Entry_2017_v2020.csv"
 REMOTE_LABELS_CSV = "/root/nih/Data_Entry_2017_v2020.csv"
+SHARD_PATH_PATTERN = re.compile(r"images-(\d+)\.tar$")
+MANIFEST_FIELDNAMES = [
+    "image_index",
+    "image_path",
+    "finding_labels",
+    "finding_labels_list",
+    "follow_up",
+    "patient_id",
+    "patient_age",
+    "patient_sex",
+    "view_position",
+    "original_width",
+    "original_height",
+    "pixel_spacing_x",
+    "pixel_spacing_y",
+    "shard_path",
+    "member_name",
+]
 
 
 @dataclass(frozen=True)
@@ -123,56 +144,87 @@ def _iter_label_rows(labels_csv: Path):
             }
 
 
-def _build_subset_manifest(labels_csv: Path, images_dir: Path, metadata_dir: Path) -> dict[str, int]:
-    image_names = {path.name for path in images_dir.glob("*.png")}
-    manifest_path = metadata_dir / "subset_manifest.csv"
-    missing_labels = 0
-    matched_rows = 0
+def _load_label_index(labels_csv: Path) -> dict[str, dict[str, str]]:
+    return {row["image_index"]: row for row in _iter_label_rows(labels_csv)}
 
-    with manifest_path.open("w", newline="") as manifest_file:
-        writer = csv.DictWriter(
-            manifest_file,
-            fieldnames=[
-                "image_index",
-                "image_path",
-                "finding_labels",
-                "finding_labels_list",
-                "follow_up",
-                "patient_id",
-                "patient_age",
-                "patient_sex",
-                "view_position",
-                "original_width",
-                "original_height",
-                "pixel_spacing_x",
-                "pixel_spacing_y",
-            ],
-        )
-        writer.writeheader()
 
-        matched_images = set()
-        for row in _iter_label_rows(labels_csv):
-            image_index = row["image_index"]
-            if image_index not in image_names:
-                continue
+def _load_existing_manifest(manifest_path: Path) -> tuple[set[str], int]:
+    if not manifest_path.exists():
+        return set(), 0
 
-            matched_images.add(image_index)
-            matched_rows += 1
-            writer.writerow(
-                {
-                    **row,
-                    "image_path": f"images/{image_index}",
-                    "finding_labels_list": ";".join(
-                        label.strip() for label in row["finding_labels"].split("|") if label.strip()
-                    ),
-                }
-            )
+    existing_images: set[str] = set()
+    row_count = 0
+    with manifest_path.open(newline="") as manifest_file:
+        reader = csv.DictReader(manifest_file)
+        for row in reader:
+            image_index = row.get("image_index")
+            if image_index:
+                existing_images.add(image_index)
+                row_count += 1
+    return existing_images, row_count
 
-    missing_labels = len(image_names - matched_images)
-    return {
-        "manifest_rows": matched_rows,
-        "images_without_labels": missing_labels,
-    }
+
+def _resolve_next_shard_index(shards_dir: Path) -> int:
+    max_index = -1
+    for shard_path in shards_dir.glob("images-*.tar"):
+        match = SHARD_PATH_PATTERN.search(shard_path.name)
+        if match is None:
+            continue
+        max_index = max(max_index, int(match.group(1)))
+    return max_index + 1
+
+
+@dataclass
+class _ShardWriter:
+    shards_dir: Path
+    images_per_shard: int
+    next_shard_index: int
+
+    def __post_init__(self) -> None:
+        self.current_shard_count = 0
+        self.current_shard_path: Path | None = None
+        self.current_archive: tarfile.TarFile | None = None
+
+    def _open_next_shard(self) -> None:
+        if self.current_archive is not None:
+            self.current_archive.close()
+        self.current_shard_path = self.shards_dir / f"images-{self.next_shard_index:06d}.tar"
+        self.current_archive = tarfile.open(self.current_shard_path, mode="w")
+        self.current_shard_count = 0
+        self.next_shard_index += 1
+
+    def add_image(self, image_name: str, payload: bytes) -> tuple[str, str]:
+        if self.current_archive is None or self.current_shard_count >= self.images_per_shard:
+            self._open_next_shard()
+
+        assert self.current_archive is not None
+        assert self.current_shard_path is not None
+
+        tar_info = tarfile.TarInfo(name=image_name)
+        tar_info.size = len(payload)
+        self.current_archive.addfile(tar_info, io.BytesIO(payload))
+        self.current_shard_count += 1
+        return str(self.current_shard_path.relative_to(self.shards_dir.parent)), image_name
+
+    def close(self) -> None:
+        if self.current_archive is not None:
+            self.current_archive.close()
+            self.current_archive = None
+
+
+def _append_manifest_rows(metadata_dir: Path, rows: list[dict[str, str]]) -> None:
+    if not rows:
+        return
+
+    shard_manifest_path = metadata_dir / "shard_manifest.csv"
+    subset_manifest_path = metadata_dir / "subset_manifest.csv"
+    for manifest_path in (shard_manifest_path, subset_manifest_path):
+        write_header = not manifest_path.exists()
+        with manifest_path.open("a", newline="") as manifest_file:
+            writer = csv.DictWriter(manifest_file, fieldnames=MANIFEST_FIELDNAMES)
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)
 
 
 @app.function(
@@ -181,61 +233,132 @@ def _build_subset_manifest(labels_csv: Path, images_dir: Path, metadata_dir: Pat
     timeout=60 * 60 * 6,
     ephemeral_disk=MIN_EPHEMERAL_DISK_MIB,
 )
-def ingest_subset(max_archives: int = DEFAULT_SUBSET_ARCHIVES, max_images: int = DEFAULT_MAX_IMAGES):
+def ingest_subset(
+    max_archives: int = DEFAULT_SUBSET_ARCHIVES,
+    max_images: int = DEFAULT_MAX_IMAGES,
+    images_per_shard: int = DEFAULT_IMAGES_PER_SHARD,
+):
     archive_limit = _normalize_limit(max_archives) or len(ARCHIVES)
     image_limit = _normalize_limit(max_images)
 
     root_dir = Path(VOLUME_MOUNT_PATH)
-    images_dir = root_dir / "images"
+    shards_dir = root_dir / "shards"
     metadata_dir = root_dir / "metadata"
     tmp_dir = Path("/tmp/nih")
-    images_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir.mkdir(parents=True, exist_ok=True)
     metadata_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     labels_destination = metadata_dir / "Data_Entry_2017_v2020.csv"
     shutil.copy2(REMOTE_LABELS_CSV, labels_destination)
 
+    label_index = _load_label_index(Path(REMOTE_LABELS_CSV))
+    existing_images, existing_manifest_rows = _load_existing_manifest(metadata_dir / "shard_manifest.csv")
+    shard_writer = _ShardWriter(
+        shards_dir=shards_dir,
+        images_per_shard=images_per_shard,
+        next_shard_index=_resolve_next_shard_index(shards_dir),
+    )
+
     processed_archives: list[dict[str, int | str]] = []
-    total_extracted = 0
+    total_new_images = 0
+    skipped_missing_labels = 0
 
-    for archive in ARCHIVES[:archive_limit]:
-        remaining = None if image_limit is None else max(image_limit - total_extracted, 0)
-        if remaining == 0:
-            break
+    try:
+        for archive in ARCHIVES[:archive_limit]:
+            remaining = None if image_limit is None else max(image_limit - total_new_images, 0)
+            if remaining == 0:
+                break
 
-        local_archive = tmp_dir / archive.name
-        _download_archive(archive.url, local_archive)
-        archive_stats = _extract_archive(local_archive, images_dir, remaining)
-        local_archive.unlink(missing_ok=True)
+            local_archive = tmp_dir / archive.name
+            _download_archive(archive.url, local_archive)
 
-        total_extracted += archive_stats["extracted"]
-        processed_archives.append(
-            {
-                "archive_name": archive.name,
-                **archive_stats,
-            }
-        )
-        volume.commit()
+            extracted = 0
+            skipped_existing = 0
+            manifest_rows: list[dict[str, str]] = []
+            with tarfile.open(local_archive, mode="r:gz") as source_archive:
+                for member in source_archive:
+                    if remaining is not None and extracted >= remaining:
+                        break
+                    if not member.isfile():
+                        continue
 
-    manifest_stats = _build_subset_manifest(Path(REMOTE_LABELS_CSV), images_dir, metadata_dir)
+                    image_name = Path(member.name).name
+                    if not image_name.endswith(".png"):
+                        continue
+                    if image_name in existing_images:
+                        skipped_existing += 1
+                        continue
+
+                    label_row = label_index.get(image_name)
+                    if label_row is None:
+                        skipped_missing_labels += 1
+                        continue
+
+                    extracted_file = source_archive.extractfile(member)
+                    if extracted_file is None:
+                        continue
+
+                    with extracted_file:
+                        payload = extracted_file.read()
+
+                    shard_path, member_name = shard_writer.add_image(image_name=image_name, payload=payload)
+                    manifest_rows.append(
+                        {
+                            **label_row,
+                            "image_path": f"{shard_path}::{member_name}",
+                            "finding_labels_list": ";".join(
+                                label.strip() for label in label_row["finding_labels"].split("|") if label.strip()
+                            ),
+                            "shard_path": shard_path,
+                            "member_name": member_name,
+                        }
+                    )
+                    existing_images.add(image_name)
+                    extracted += 1
+
+            _append_manifest_rows(metadata_dir, manifest_rows)
+            local_archive.unlink(missing_ok=True)
+
+            total_new_images += extracted
+            processed_archives.append(
+                {
+                    "archive_name": archive.name,
+                    "extracted": extracted,
+                    "skipped_existing": skipped_existing,
+                }
+            )
+            volume.commit()
+    finally:
+        shard_writer.close()
+
     volume.commit()
 
-    final_image_count = sum(1 for _ in images_dir.glob("*.png"))
+    _, final_manifest_rows = _load_existing_manifest(metadata_dir / "shard_manifest.csv")
+    final_shard_count = sum(1 for _ in shards_dir.glob("images-*.tar"))
     result = {
         "volume_name": VOLUME_NAME,
         "volume_path": VOLUME_MOUNT_PATH,
         "requested_archives": archive_limit,
         "requested_max_images": image_limit,
+        "images_per_shard": images_per_shard,
         "processed_archives": processed_archives,
-        "final_image_count": final_image_count,
-        **manifest_stats,
+        "new_images_written": total_new_images,
+        "final_image_count": final_manifest_rows,
+        "final_shard_count": final_shard_count,
+        "manifest_rows": final_manifest_rows,
+        "images_without_labels": skipped_missing_labels,
+        "existing_manifest_rows": existing_manifest_rows,
     }
     print(json.dumps(result, indent=2, sort_keys=True))
     return result
 
 
 @app.local_entrypoint()
-def main(max_archives: int = DEFAULT_SUBSET_ARCHIVES, max_images: int = DEFAULT_MAX_IMAGES):
-    result = ingest_subset.remote(max_archives=max_archives, max_images=max_images)
+def main(
+    max_archives: int = DEFAULT_SUBSET_ARCHIVES,
+    max_images: int = DEFAULT_MAX_IMAGES,
+    images_per_shard: int = DEFAULT_IMAGES_PER_SHARD,
+):
+    result = ingest_subset.remote(max_archives=max_archives, max_images=max_images, images_per_shard=images_per_shard)
     print(json.dumps(result, indent=2, sort_keys=True))
