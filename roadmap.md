@@ -10,8 +10,10 @@ The project now has:
 
 - a working NIH data ingestion flow into Modal `Volume v2`
 - a local-first baseline training experiment under `experiment_1/`
-- a Modal training wrapper with persisted outputs and TensorBoard logging
-- initial throughput diagnostics showing the current full-dataset Modal run is input-pipeline bound rather than GPU bound
+- a shard-first training experiment under `experiment_2/`
+- Modal training wrappers with persisted outputs and TensorBoard logging
+- local auto-sync for `experiment_2` Modal outputs while the run command is active
+- throughput diagnostics showing the current full-dataset Modal run is input-pipeline bound rather than GPU bound
 
 ## Completed work
 
@@ -29,9 +31,9 @@ What it does:
 - uses hard-coded NIH Box direct-download archive links
 - creates or reuses a Modal `Volume v2` named `nih-chestxray`
 - downloads archives into `/tmp/nih` inside Modal
-- extracts PNG files into `/mnt/nih/images`
+- writes plain tar shards into `/mnt/nih/shards`
 - copies `dataset/Data_Entry_2017_v2020.csv` into `/mnt/nih/metadata`
-- builds a subset manifest for extracted images
+- builds `shard_manifest.csv` and a shard-aware `subset_manifest.csv`
 - commits the volume after each processed archive
 
 Validated result:
@@ -110,22 +112,82 @@ The training code has been improved to better support GPU training:
 - channels-last tensors on CUDA
 - `torch.backends.cudnn.benchmark = True`
 
+### 5. Shard-first experiment 2
+
+Implemented under `experiment_2/`.
+
+Files added:
+
+- `experiment_2/__init__.py`
+- `experiment_2/config.py`
+- `experiment_2/dataset.py`
+- `experiment_2/metrics.py`
+- `experiment_2/model.py`
+- `experiment_2/train.py`
+- `experiment_2/modal_train.py`
+- `experiment_2/smoke_test.py`
+- `experiment_2/shards.py`
+- `experiment_2/sync_outputs.py`
+- `experiment_2/README.md`
+
+What it does:
+
+- reads NIH samples directly from plain `.tar` shards on the Modal volume
+- uses `metadata/shard_manifest.csv` as the source of truth for sample discovery
+- preserves patient-level splitting by `Patient ID`
+- persists checkpoints, metrics, and TensorBoard logs under `/mnt/out/experiment_2/<run_name>/`
+- auto-syncs remote run outputs into local `experiment_2/outputs/<run_name>/` while the local training command is running
+
+Current Modal resources for `experiment_2`:
+
+- GPU: `L4`
+- CPU: `16`
+- memory: `16384` MB
+
+Validated result:
+
+- `uv run python -m experiment_2.smoke_test` passed
+- shard-manifest loading, tar reads, dataloader iteration, and a single optimizer step all worked locally
+
 ## Current data layout
 
 ### Modal data volume
 
 ```text
 /mnt/nih/
-  images/
+  shards/
+    images-000000.tar
+    images-000001.tar
   metadata/
     Data_Entry_2017_v2020.csv
+    shard_manifest.csv
     subset_manifest.csv
 ```
 
 ### Modal training output volume
 
 ```text
-/mnt/out/experiment_1/<run_name>/
+/mnt/out/
+  experiment_1/<run_name>/
+    best_model.pt
+    checkpoints/
+    config.json
+    metrics.json
+    metrics.jsonl
+    tensorboard/
+  experiment_2/<run_name>/
+    best_model.pt
+    checkpoints/
+    config.json
+    metrics.json
+    metrics.jsonl
+    tensorboard/
+```
+
+### Local auto-synced experiment 2 outputs
+
+```text
+experiment_2/outputs/<run_name>/
   best_model.pt
   checkpoints/
   config.json
@@ -156,8 +218,10 @@ For the next full Modal run, the current recommendation is:
 
 - GPU: `L4`
 - image size: `224`
-- batch size: `128` if it fits, otherwise `64`
-- num workers: `8`
+- CPU: `16`
+- memory: `16384` MB
+- batch size: `256` if it fits, otherwise `128`
+- num workers: `16`
 - AMP: enabled
 - pretrained weights: enabled
 - step logging every `50` steps
@@ -165,11 +229,11 @@ For the next full Modal run, the current recommendation is:
 Example command:
 
 ```bash
-uv run modal run experiment_1/modal_train.py \
-  --run-name full_resnet18_e3_v2 \
+uv run modal run experiment_2/modal_train.py \
+  --run-name exp2_bs256_cpu16 \
   --epochs 3 \
-  --batch-size 128 \
-  --num-workers 8 \
+  --batch-size 256 \
+  --num-workers 16 \
   --log-every-steps 50 \
   --pretrained \
   --amp
@@ -178,11 +242,11 @@ uv run modal run experiment_1/modal_train.py \
 Fallback if memory or stability becomes an issue:
 
 ```bash
-uv run modal run experiment_1/modal_train.py \
-  --run-name full_resnet18_e3_v2_bs64 \
+uv run modal run experiment_2/modal_train.py \
+  --run-name exp2_bs128_cpu16 \
   --epochs 3 \
-  --batch-size 64 \
-  --num-workers 8 \
+  --batch-size 128 \
+  --num-workers 16 \
   --log-every-steps 50 \
   --pretrained \
   --amp
@@ -192,11 +256,11 @@ uv run modal run experiment_1/modal_train.py \
 
 ### 1. Keep the original dataset unchanged
 
-Do not overwrite the original NIH PNGs in the main Modal volume.
+Do not overwrite the original source dataset semantics in the main Modal volume.
 
 Reasons:
 
-- preserves maximum image information
+- preserves maximum image information inside the original archives and shard members
 - allows future experiments at different image resolutions
 - avoids irreversible preprocessing decisions too early
 
@@ -208,11 +272,12 @@ Examples:
 - `/mnt/nih_resized/images_320/`
 - `/mnt/nih_resized/images_512/`
 
-### 2. Prefer on-the-fly resize first
+### 2. Prefer shard-first, on-the-fly resize first
 
 The current approach is:
 
 - load original images from the Modal volume
+- load them from shard members rather than loose per-image files
 - resize in the dataloader
 - measure throughput and GPU utilization
 
@@ -250,13 +315,13 @@ uv run modal run ingestion/modal_ingest_nih.py
 Larger subset import:
 
 ```bash
-uv run modal run ingestion/modal_ingest_nih.py --max-archives 2 --max-images 12000
+uv run modal run ingestion/modal_ingest_nih.py --max-archives 2 --max-images 12000 --images-per-shard 1024
 ```
 
 Full import:
 
 ```bash
-uv run modal run ingestion/modal_ingest_nih.py --max-archives 12 --max-images 0
+uv run modal run ingestion/modal_ingest_nih.py --max-archives 12 --max-images 0 --images-per-shard 1024
 ```
 
 ### Local experiment 1
@@ -295,14 +360,31 @@ uv run modal run experiment_1/modal_train.py \
   --pretrained
 ```
 
+### Modal experiment 2
+
+Smoke-sized Modal check:
+
+```bash
+uv run modal run experiment_2/modal_train.py \
+  --run-name exp2_warmup \
+  --epochs 1 \
+  --batch-size 64 \
+  --num-workers 8 \
+  --max-train-samples 2048 \
+  --max-val-samples 512 \
+  --max-test-samples 512 \
+  --pretrained \
+  --amp
+```
+
 Recommended next full run:
 
 ```bash
-uv run modal run experiment_1/modal_train.py \
-  --run-name full_resnet18_e3_v2 \
+uv run modal run experiment_2/modal_train.py \
+  --run-name exp2_bs256_cpu16 \
   --epochs 3 \
-  --batch-size 128 \
-  --num-workers 8 \
+  --batch-size 256 \
+  --num-workers 16 \
   --log-every-steps 50 \
   --pretrained \
   --amp
@@ -313,53 +395,53 @@ uv run modal run experiment_1/modal_train.py \
 List run artifacts:
 
 ```bash
-uv run modal volume ls nih-training-outputs /experiment_1/full_resnet18_e3_v2
+uv run modal volume ls nih-training-outputs /experiment_2/exp2_bs256_cpu16
 ```
 
-Download a run locally:
+Catch up local sync for a completed run:
 
 ```bash
-uv run modal volume get nih-training-outputs /experiment_1/full_resnet18_e3_v2 experiment_1/outputs/full_resnet18_e3_v2
+uv run python -m experiment_2.sync_outputs --run-name exp2_bs256_cpu16 --once
 ```
 
 Launch TensorBoard on downloaded logs:
 
 ```bash
-uv run tensorboard --logdir experiment_1/outputs/full_resnet18_e3_v2/tensorboard
+uv run tensorboard --logdir experiment_2/outputs/exp2_bs256_cpu16/tensorboard
 ```
 
 ## Immediate next steps
 
-### Phase 1: finish verifying full-data training throughput
+### Phase 1: finish verifying full-data shard training throughput
 
 1. Stop the current low-utilization full run if it is still active.
-2. Relaunch with larger batch size and updated dataloader defaults.
+2. Relaunch `experiment_2` with larger batch size and updated dataloader defaults.
 3. Confirm that step-level logs appear during epoch 1.
 4. Check whether GPU utilization and power move materially higher.
 
 Success criteria:
 
 - significantly higher GPU utilization than `22%`
-- higher GPU memory usage than `1.9 GB`
+- higher GPU memory usage than `3 GB`
 - `epoch_001.pt` appears in the output volume in a reasonable amount of time
 
 ### Phase 2: establish a trustworthy first baseline
 
-1. Complete a `3`-epoch full-dataset run.
-2. Pull down `metrics.json`, `metrics.jsonl`, and TensorBoard logs.
+1. Complete a `3`-epoch full-dataset `experiment_2` run.
+2. Confirm local auto-sync is pulling `metrics.json`, `metrics.jsonl`, checkpoints, and TensorBoard logs during the run.
 3. Review:
    - train loss
    - val loss
    - val macro AUROC
    - per-class AUROC
-4. Save the best checkpoint as the first baseline artifact.
+4. Save the best checkpoint as the first shard-first baseline artifact.
 
 ### Phase 3: decide whether preprocessing is necessary
 
-If GPU utilization remains low after the dataloader and batch-size changes:
+If GPU utilization remains low after the shard, dataloader, and batch-size changes:
 
 1. consider a second-stage preprocessing pipeline
-2. generate resized derivative datasets or shards
+2. generate resized derivative datasets or alternate shard layouts
 3. benchmark training against those derivatives
 
 ### Phase 4: second model iteration
@@ -380,6 +462,7 @@ Not yet implemented:
 - threshold tuning for multi-label prediction
 - resized derivative dataset generation
 - second architecture experiments such as `DenseNet121`
+- true detached ingestion launch path using `.spawn()` rather than `.remote()` from a local entrypoint
 
 ## Decision summary
 
@@ -389,4 +472,5 @@ Current decision path:
 - keep `ResNet18` as experiment 1 baseline
 - continue using `L4` for now
 - optimize input pipeline before upgrading GPU
-- use TensorBoard plus persisted JSON artifacts for monitoring
+- use shard-first training for the next serious full-data baseline
+- use TensorBoard plus persisted JSON artifacts and local auto-sync for monitoring

@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
+import re
 
 import numpy as np
 import torch
@@ -20,6 +21,9 @@ from experiment_2.config import CLASS_NAMES, DEFAULT_IMAGE_ROOT, DEFAULT_LABELS_
 from experiment_2.dataset import create_datasets
 from experiment_2.metrics import multilabel_f1, safe_macro_auroc_with_names
 from experiment_2.model import build_model
+
+
+CHECKPOINT_EPOCH_PATTERN = re.compile(r"epoch_(\d+)\.pt$")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -43,6 +47,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--log-every-steps", type=int, default=100)
     parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--resume-from", type=Path, default=None)
     return parser
 
 
@@ -73,6 +78,14 @@ def create_run_dir(output_dir: Path, run_name: str) -> Path:
     run_dir = output_dir / resolve_run_name(run_name)
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
+
+
+def resolve_resume_run_name(run_name: str, resume_from: Path | None) -> str:
+    if run_name:
+        return run_name
+    if resume_from is not None:
+        return resume_from.parent.parent.name
+    return resolve_run_name(run_name)
 
 
 def append_jsonl(path: Path, payload: dict[str, object]) -> None:
@@ -212,6 +225,38 @@ def save_json(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True))
 
 
+def load_json(path: Path) -> dict[str, object]:
+    return json.loads(path.read_text())
+
+
+def load_resume_state(
+    resume_from: Path,
+    model: nn.Module,
+    optimizer: AdamW,
+    scaler: GradScaler,
+    device: torch.device,
+) -> tuple[int, float, Path | None]:
+    checkpoint = torch.load(resume_from, map_location=device)
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        if optimizer_state is not None:
+            optimizer.load_state_dict(optimizer_state)
+        scaler_state = checkpoint.get("scaler_state_dict")
+        if scaler_state is not None:
+            scaler.load_state_dict(scaler_state)
+        start_epoch = int(checkpoint.get("epoch", 0)) + 1
+        best_macro_auroc = float(checkpoint.get("best_macro_auroc", float("-inf")))
+        best_model_path_value = checkpoint.get("best_model_path")
+        best_model_path = Path(best_model_path_value) if isinstance(best_model_path_value, str) and best_model_path_value else None
+        return start_epoch, best_macro_auroc, best_model_path
+
+    model.load_state_dict(checkpoint)
+    match = CHECKPOINT_EPOCH_PATTERN.search(resume_from.name)
+    resumed_epoch = int(match.group(1)) if match is not None else 0
+    return resumed_epoch + 1, float("-inf"), None
+
+
 def run_training(
     args: argparse.Namespace,
     after_epoch: Callable[[int, Path, dict[str, object]], None] | None = None,
@@ -219,11 +264,13 @@ def run_training(
     set_seed(args.seed)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    run_dir = create_run_dir(args.output_dir, args.run_name)
+    resolved_run_name = resolve_resume_run_name(args.run_name, args.resume_from)
+    run_dir = create_run_dir(args.output_dir, resolved_run_name)
     checkpoints_dir = run_dir / "checkpoints"
     tensorboard_dir = run_dir / "tensorboard"
     metrics_jsonl_path = run_dir / "metrics.jsonl"
     config_path = run_dir / "config.json"
+    metrics_json_path = run_dir / "metrics.json"
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -244,21 +291,66 @@ def run_training(
 
     save_json(config_path, make_serializable_args(args))
 
-    run_summary: dict[str, object] = {
-        "device": str(device),
-        "class_names": CLASS_NAMES,
-        "run_dir": str(run_dir),
-        "data_mode": bundle.data_mode,
-        "train_size": len(bundle.train_dataset),
-        "val_size": len(bundle.val_dataset),
-        "test_size": len(bundle.test_dataset),
-        "epochs": [],
-    }
+    run_summary: dict[str, object]
+    if args.resume_from is not None and metrics_json_path.exists():
+        run_summary = load_json(metrics_json_path)
+        existing_epochs = run_summary.get("epochs")
+        if not isinstance(existing_epochs, list):
+            run_summary["epochs"] = []
+    else:
+        run_summary = {
+            "device": str(device),
+            "class_names": CLASS_NAMES,
+            "run_dir": str(run_dir),
+            "data_mode": bundle.data_mode,
+            "train_size": len(bundle.train_dataset),
+            "val_size": len(bundle.val_dataset),
+            "test_size": len(bundle.test_dataset),
+            "epochs": [],
+        }
 
-    best_macro_auroc = float("-inf")
+    run_summary.update(
+        {
+            "device": str(device),
+            "class_names": CLASS_NAMES,
+            "run_dir": str(run_dir),
+            "data_mode": bundle.data_mode,
+            "train_size": len(bundle.train_dataset),
+            "val_size": len(bundle.val_dataset),
+            "test_size": len(bundle.test_dataset),
+        }
+    )
+
     best_model_path = run_dir / "best_model.pt"
+    start_epoch = 1
+    best_macro_auroc = float("-inf")
+    if args.resume_from is not None:
+        start_epoch, best_macro_auroc, resumed_best_model_path = load_resume_state(
+            resume_from=args.resume_from,
+            model=model,
+            optimizer=optimizer,
+            scaler=scaler,
+            device=device,
+        )
+        if resumed_best_model_path is not None:
+            best_model_path = resumed_best_model_path
+        print(
+            json.dumps(
+                {
+                    "event": "resume_loaded",
+                    "resume_from": str(args.resume_from),
+                    "start_epoch": start_epoch,
+                    "best_macro_auroc": None if best_macro_auroc == float("-inf") else best_macro_auroc,
+                    "run_dir": str(run_dir),
+                },
+                sort_keys=True,
+            )
+        )
 
-    for epoch in range(1, args.epochs + 1):
+    if start_epoch > args.epochs:
+        raise ValueError(f"Resume checkpoint is already at epoch {start_epoch - 1}, which exceeds requested epochs={args.epochs}")
+
+    for epoch in range(start_epoch, args.epochs + 1):
         started_at = time.time()
         print(json.dumps({"epoch": epoch, "event": "epoch_start", "train_steps": len(train_loader), "val_steps": len(val_loader)}, sort_keys=True))
         train_loss, train_targets, train_probabilities = run_epoch(
@@ -300,14 +392,24 @@ def run_training(
         log_metrics_to_tensorboard(writer, "val", val_metrics, epoch)
         writer.add_scalar("runtime/epoch_duration_seconds", epoch_summary["duration_seconds"], epoch)
 
-        if args.checkpoint_every > 0 and epoch % args.checkpoint_every == 0:
-            checkpoint_path = checkpoints_dir / f"epoch_{epoch:03d}.pt"
-            torch.save(model.state_dict(), checkpoint_path)
-
         current_macro_auroc = val_metrics["macro_auroc"]
         if current_macro_auroc is not None and current_macro_auroc > best_macro_auroc:
             best_macro_auroc = current_macro_auroc
             torch.save(model.state_dict(), best_model_path)
+
+        if args.checkpoint_every > 0 and epoch % args.checkpoint_every == 0:
+            checkpoint_path = checkpoints_dir / f"epoch_{epoch:03d}.pt"
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "scaler_state_dict": scaler.state_dict() if amp_enabled else None,
+                    "best_macro_auroc": best_macro_auroc,
+                    "best_model_path": str(best_model_path) if best_model_path.exists() else None,
+                },
+                checkpoint_path,
+            )
 
         if after_epoch is not None:
             after_epoch(epoch, run_dir, epoch_summary)

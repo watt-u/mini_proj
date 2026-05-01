@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import modal
 
-from experiment_2.train import build_arg_parser, run_training
+from experiment_2.config import DEFAULT_OUTPUT_DIR
+from experiment_2.sync_outputs import DEFAULT_SYNC_INTERVAL_SECONDS, poll_run_outputs, sync_run_outputs
+from experiment_2.train import build_arg_parser, resolve_run_name, run_training
+
+
+DEFAULT_SYNC_LOCAL = True
 
 
 APP_NAME = "experiment-2-train"
@@ -49,8 +55,9 @@ def _build_config(
     checkpoint_every: int,
     log_every_steps: int,
     amp: bool,
+    resume_from: str,
 ) -> dict[str, object]:
-    return {
+    config: dict[str, object] = {
         "shard_manifest": f"{DATA_MOUNT_PATH}/metadata/shard_manifest.csv",
         "output_dir": f"{OUTPUT_MOUNT_PATH}/experiment_2",
         "run_name": run_name,
@@ -69,6 +76,9 @@ def _build_config(
         "log_every_steps": log_every_steps,
         "amp": amp,
     }
+    if resume_from:
+        config["resume_from"] = resume_from
+    return config
 
 
 @app.function(
@@ -119,9 +129,13 @@ def main(
     checkpoint_every: int = 1,
     log_every_steps: int = 50,
     amp: bool = True,
+    resume_from: str = "",
+    sync_local: bool = DEFAULT_SYNC_LOCAL,
+    sync_interval_seconds: float = DEFAULT_SYNC_INTERVAL_SECONDS,
 ) -> None:
+    resolved_run_name = resolve_run_name(run_name)
     config = _build_config(
-        run_name=run_name,
+        run_name=resolved_run_name,
         image_size=image_size,
         batch_size=batch_size,
         epochs=epochs,
@@ -136,6 +150,31 @@ def main(
         checkpoint_every=checkpoint_every,
         log_every_steps=log_every_steps,
         amp=amp,
+        resume_from=resume_from,
     )
-    result = train_modal.remote(config)
+
+    stop_event = threading.Event()
+    sync_thread: threading.Thread | None = None
+    if sync_local:
+        sync_thread = threading.Thread(
+            target=poll_run_outputs,
+            kwargs={
+                "run_name": resolved_run_name,
+                "destination": DEFAULT_OUTPUT_DIR,
+                "interval_seconds": sync_interval_seconds,
+                "stop_event": stop_event,
+            },
+            daemon=True,
+        )
+        sync_thread.start()
+
+    try:
+        result = train_modal.remote(config)
+    finally:
+        stop_event.set()
+        if sync_thread is not None:
+            sync_thread.join(timeout=max(sync_interval_seconds, 1.0) + 5.0)
+        if sync_local:
+            sync_run_outputs(run_name=resolved_run_name, destination=DEFAULT_OUTPUT_DIR)
+
     print(json.dumps(result, indent=2, sort_keys=True))
